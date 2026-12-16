@@ -1,0 +1,56 @@
+[camera]
+index = 0
+width = 640
+height = 480
+fps = 30
+mirror_x = true
+
+[models]
+palm_model_path = "models/palm_detection_mediapipe_2023feb.onnx"
+landmark_model_path = "models/handpose_estimation_mediapipe_2023feb.onnx"
+intra_threads = 2
+palm_score_threshold = 0.5
+palm_nms_threshold = 0.3
+landmark_conf_threshold = 0.5
+grace_frames = 2
+
+[control]
+# Normalized [x1, y1, x2, y2] inner camera region mapped to the target monitor
+active_box = [0.18, 0.15, 0.82, 0.78]
+# Scale-invariant pinch distance ratios (thumb-to-tip / rigid palm scale)
+pinch_enter_ratio = 0.28
+pinch_exit_ratio = 0.38
+pinch_disambiguation_margin = 0.07
+pinch_approach_ratio = 0.42
+pinch_approach_freeze_px = 10.0
+# Pinch confirmation and post-release cooldown timings (ms)
+index_pinch_confirm_ms = 35
+index_pinch_cooldown_ms = 160
+middle_pinch_confirm_ms = 45
+middle_pinch_cooldown_ms = 220
+# Drag breakaway thresholds (pixels from click point and hold duration in ms)
+drag_breakaway_px = 12.0
+drag_hold_breakaway_px = 6.0
+drag_hold_ms = 180
+# Closed-fist pause timings and finger extension/curl thresholds
+fist_enter_confirm_ms = 80
+fist_exit_confirm_ms = 60
+post_fist_move_delay_ms = 30
+finger_extended_ratio = 1.12
+finger_open_resume_ratio = 1.08
+finger_curled_ratio = 0.94
+fist_tip_to_palm_ratio = 0.85
+soft_frame_margin = 0.03
+# One Euro Filter smoothing and micro-deadzone
+one_euro_min_cutoff = 1.2
+one_euro_beta = 2.5
+one_euro_d_cutoff = 1.0
+deadzone_px = 1.5
+# Target display ("primary", "all", or monitor index) and hand preference ("any", "right", "left")
+monitor = "primary"
+preferred_hand = "any"
+low_light_luma_threshold = 45.0
+
+[hotkeys]
+pause = "Ctrl+Alt+P"
+quit = "Ctrl+Alt+Q"
