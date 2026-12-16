@@ -14,7 +14,9 @@ use cursand::control::CursorController;
 use cursand::hotkey::{ControlFlags, HotkeyGuard};
 use cursand::input::enigo_backend::EnigoBackend;
 use cursand::input::{DryRunBackend, PointerBackend};
-use cursand::vision::{estimate_mean_luma, HandTracker, PreferredHand};
+use cursand::metrics::{PipelineMetrics, StageSample};
+use cursand::overlay::{DebugOverlay, OverlayFrameData};
+use cursand::vision::{estimate_mean_luma, HandTracker, PreferredHand, TrackOutcome};
 
 const PALM_MODEL_URL: &str =
     "https://huggingface.co/opencv/palm_detection_mediapipe/resolve/main/palm_detection_mediapipe_2023feb.onnx";
@@ -54,6 +56,11 @@ fn main() -> Result<()> {
 
     let target_monitor = resolve_monitor(&cfg, &*backend, cli.dry_run)?;
     let mut controller = CursorController::new(&cfg, target_monitor);
+    let mut overlay = if cli.debug {
+        Some(DebugOverlay::new(cam_w as usize, cam_h as usize)?)
+    } else {
+        None
+    };
 
     tracing::info!(
         monitor_x = target_monitor.x,
@@ -62,23 +69,19 @@ fn main() -> Result<()> {
         monitor_h = target_monitor.height,
         effective_box = ?controller.effective_box(),
         preferred_hand = %cfg.control.preferred_hand,
+        debug_overlay = cli.debug,
         dry_run = cli.dry_run,
         pause_hotkey = %cfg.hotkeys.pause,
         quit_hotkey = %cfg.hotkeys.quit,
-        "Cursand started (Esc/q in focused terminal or global quit chord to exit)"
+        "Cursand started (Esc/q in focused terminal/overlay or global quit chord to exit)"
     );
 
     let mut processed_frames: u64 = 0;
     let mut last_low_light_warn: Option<Instant> = None;
-
-    // Rolling --stats counters
-    let mut stats_window_start = Instant::now();
-    let mut stats_frames: u64 = 0;
-    let mut stats_palm_runs: u64 = 0;
-    let mut stats_hands_seen: u64 = 0;
-    let mut stats_grace_frames: u64 = 0;
-    let mut stats_latency_sum_ms: f64 = 0.0;
-    let mut prev_dropped: u64 = 0;
+    let mut last_mean_luma = 128.0f32;
+    let mut last_fps = 0.0f64;
+    let mut last_p95_ms = 0.0f64;
+    let mut metrics = PipelineMetrics::new(120);
 
     while !flags.should_exit() {
         if let Some(limit) = cli.max_frames {
@@ -90,16 +93,21 @@ fn main() -> Result<()> {
         let Some(frame) = mailbox.take_timeout(Duration::from_millis(100)) else {
             continue;
         };
+        let t_dequeued = Instant::now();
+        let capture_ms = t_dequeued
+            .saturating_duration_since(frame.captured_at)
+            .as_secs_f64()
+            * 1000.0;
         processed_frames += 1;
 
         if processed_frames % 30 == 1 {
-            let mean_luma = estimate_mean_luma(&frame.rgb);
-            if mean_luma < cfg.control.low_light_luma_threshold
+            last_mean_luma = estimate_mean_luma(&frame.rgb);
+            if last_mean_luma < cfg.control.low_light_luma_threshold
                 && last_low_light_warn
                     .is_none_or(|prev| prev.elapsed() >= Duration::from_secs(10))
             {
                 tracing::warn!(
-                    mean_luma = format_args!("{mean_luma:.1}"),
+                    mean_luma = format_args!("{last_mean_luma:.1}"),
                     threshold = cfg.control.low_light_luma_threshold,
                     "low lighting detected; hand tracking accuracy may degrade"
                 );
@@ -107,66 +115,102 @@ fn main() -> Result<()> {
             }
         }
 
-        let now = Instant::now();
         let hotkey_paused = flags.is_paused();
-
-        let obs = if hotkey_paused {
+        let t_infer = Instant::now();
+        let outcome = if hotkey_paused {
             tracker.reset();
-            None
+            TrackOutcome {
+                observation: None,
+                used_palm_detector: false,
+            }
         } else {
-            let res = tracker.track(&frame.rgb, frame.width, frame.height)?;
-            if res.is_none() || res.as_ref().is_some_and(|o| o.used_palm_detector) {
-                stats_palm_runs += 1;
-            }
-            if let Some(ref o) = res {
-                stats_hands_seen += 1;
-                if o.is_grace_frame {
-                    stats_grace_frames += 1;
-                }
-            }
-            res
+            tracker.track_with_meta(&frame.rgb, frame.width, frame.height)?
         };
+        let infer_ms = t_infer.elapsed().as_secs_f64() * 1000.0;
 
+        let t_ctrl = Instant::now();
         let ctrl_out = controller.update(
-            now,
-            obs.as_ref(),
+            t_ctrl,
+            outcome.observation.as_ref(),
             frame.width,
             frame.height,
             hotkey_paused,
         );
-        for action in ctrl_out.actions {
-            backend.apply(action)?;
+        let control_ms = t_ctrl.elapsed().as_secs_f64() * 1000.0;
+
+        let t_inj = Instant::now();
+        for action in &ctrl_out.actions {
+            backend.apply(*action)?;
+        }
+        let inject_ms = t_inj.elapsed().as_secs_f64() * 1000.0;
+
+        let t_ov = Instant::now();
+        let mut keep_running = true;
+        if let Some(ref mut ov) = overlay {
+            let ov_data = OverlayFrameData {
+                rgb: &frame.rgb,
+                frame_w: frame.width,
+                frame_h: frame.height,
+                mirror_x: cfg.camera.mirror_x,
+                effective_box: controller.effective_box(),
+                soft_margin: cfg.control.soft_frame_margin,
+                obs: outcome.observation.as_ref(),
+                features: ctrl_out.features.as_ref(),
+                state: ctrl_out.state,
+                fps: last_fps,
+                p95_latency_ms: last_p95_ms,
+                low_light: last_mean_luma < cfg.control.low_light_luma_threshold,
+                mean_luma: last_mean_luma,
+            };
+            keep_running = ov.render_and_poll(&ov_data, &flags);
+        }
+        let overlay_ms = t_ov.elapsed().as_secs_f64() * 1000.0;
+
+        let total_e2e_ms = frame.captured_at.elapsed().as_secs_f64() * 1000.0;
+        metrics.push(StageSample {
+            capture_ms,
+            infer_ms,
+            control_ms,
+            inject_ms,
+            overlay_ms,
+            total_e2e_ms,
+            used_palm_detector: outcome.used_palm_detector,
+            hand_detected: outcome.observation.is_some(),
+            is_grace_frame: outcome
+                .observation
+                .as_ref()
+                .is_some_and(|o| o.is_grace_frame),
+        });
+
+        mailbox.recycle(frame.rgb);
+
+        if metrics.window_elapsed() >= Duration::from_secs(2) {
+            let summary = metrics.snapshot(mailbox.dropped_frames(), true);
+            last_fps = summary.fps;
+            last_p95_ms = summary.total_e2e.p95;
+
+            if cli.stats {
+                tracing::info!(
+                    fps = format_args!("{:.1}", summary.fps),
+                    dropped = summary.dropped,
+                    palm_pct = format_args!("{:.1}%", summary.palm_pct),
+                    hands_seen = summary.hands_seen,
+                    grace = summary.grace_frames,
+                    e2e_p50_ms = format_args!("{:.2}", summary.total_e2e.p50),
+                    e2e_p95_ms = format_args!("{:.2}", summary.total_e2e.p95),
+                    cap_p95_ms = format_args!("{:.2}", summary.capture.p95),
+                    inf_p95_ms = format_args!("{:.2}", summary.infer.p95),
+                    ctrl_p95_ms = format_args!("{:.3}", summary.control.p95),
+                    inj_p95_ms = format_args!("{:.3}", summary.inject.p95),
+                    ov_p95_ms = format_args!("{:.2}", summary.overlay.p95),
+                    state = ?ctrl_out.state,
+                    "pipeline stats"
+                );
+            }
         }
 
-        let latency_ms = frame.captured_at.elapsed().as_secs_f64() * 1000.0;
-        stats_frames += 1;
-        stats_latency_sum_ms += latency_ms;
-
-        if cli.stats && stats_window_start.elapsed() >= Duration::from_secs(2) {
-            let elapsed = stats_window_start.elapsed().as_secs_f64();
-            let fps = stats_frames as f64 / elapsed;
-            let avg_ms = stats_latency_sum_ms / (stats_frames.max(1) as f64);
-            let total_dropped = mailbox.dropped_frames();
-            let window_dropped = total_dropped.saturating_sub(prev_dropped);
-            prev_dropped = total_dropped;
-
-            tracing::info!(
-                fps = format_args!("{fps:.1}"),
-                avg_latency_ms = format_args!("{avg_ms:.2}"),
-                dropped = window_dropped,
-                hands_seen = stats_hands_seen,
-                grace = stats_grace_frames,
-                palm_runs = stats_palm_runs,
-                state = ?ctrl_out.state,
-                "pipeline stats"
-            );
-
-            stats_window_start = Instant::now();
-            stats_frames = 0;
-            stats_palm_runs = 0;
-            stats_hands_seen = 0;
-            stats_grace_frames = 0;
-            stats_latency_sum_ms = 0.0;
+        if !keep_running {
+            break;
         }
     }
 
@@ -212,7 +256,7 @@ fn ensure_model_exists(path: &Path, url: &str) -> Result<()> {
         return Ok(());
     }
     bail!(
-        "missing ONNX model at '{}'. Download it from:\n  {}",
+        "missing ONNX model at '{}'. Run ./scripts/fetch_models.sh or download it from:\n  {}",
         path.display(),
         url
     );

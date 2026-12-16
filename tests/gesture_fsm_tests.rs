@@ -1,8 +1,14 @@
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
+
+use cursand::config::AppConfig;
 use cursand::control::features::{extract_features, HandFeatures};
 use cursand::control::gesture_fsm::{GestureFsm, GestureParams, GestureState};
+use cursand::control::mapper::MonitorRect;
+use cursand::control::CursorController;
 use cursand::input::PointerAction;
+use cursand::vision::HandObservation;
 
 fn make_open_palm_features() -> HandFeatures {
     HandFeatures {
@@ -298,4 +304,158 @@ fn active_drag_releases_left_button_on_every_pause_or_loss_path() {
     assert_eq!(out.state, GestureState::PausedByFist);
     assert_eq!(out.actions, vec![PointerAction::LeftUp]);
     assert!(!fsm.is_left_held());
+}
+
+#[derive(Deserialize)]
+struct ReplayRecord {
+    t_ms: u64,
+    hotkey_paused: bool,
+    landmarks: Option<[[f32; 3]; 21]>,
+}
+
+fn build_synthetic_pinch_palm(center: [f32; 2], scale: f32, aspect: f32) -> [[f32; 3]; 21] {
+    let mut lm = build_synthetic_open_palm(center, scale, aspect);
+    // Bring index tip (8) onto thumb tip (4) so d_idx < 0.28 while other fingers remain open.
+    lm[8][0] = lm[4][0] + 0.005 / aspect;
+    lm[8][1] = lm[4][1] + 0.005;
+    lm
+}
+
+fn build_synthetic_fist_palm(center: [f32; 2], scale: f32, aspect: f32) -> [[f32; 3]; 21] {
+    let ac_pts: [[f32; 2]; 21] = [
+        [0.00, 0.12],   // 0 wrist
+        [-0.07, 0.08],  // 1
+        [-0.09, 0.03],  // 2
+        [-0.07, 0.01],  // 3
+        [-0.04, 0.02],  // 4 thumb tucked
+        [-0.06, -0.04], // 5 index mcp
+        [-0.06, -0.09], // 6 index pip
+        [-0.06, -0.03], // 7
+        [-0.05, 0.02],  // 8 index tip curled inside palm
+        [0.00, -0.05],  // 9 middle mcp
+        [0.00, -0.10],  // 10 middle pip
+        [0.00, -0.03],  // 11
+        [0.00, 0.02],   // 12 middle tip curled
+        [0.05, -0.04],  // 13 ring mcp
+        [0.05, -0.09],  // 14 ring pip
+        [0.05, -0.03],  // 15
+        [0.05, 0.02],   // 16 ring tip curled
+        [0.10, -0.02],  // 17 pinky mcp
+        [0.10, -0.07],  // 18 pinky pip
+        [0.10, -0.01],  // 19
+        [0.10, 0.03],   // 20 pinky tip curled
+    ];
+    let mut lm = [[0.0f32; 3]; 21];
+    for i in 0..21 {
+        lm[i][0] = center[0] + (ac_pts[i][0] * scale) / aspect;
+        lm[i][1] = center[1] + ac_pts[i][1] * scale;
+    }
+    lm
+}
+
+#[test]
+fn offline_jsonl_replay_drives_full_gesture_flow_within_latency_budget() {
+    let aspect = 640.0 / 480.0;
+    let steps: Vec<(u64, bool, Option<[[f32; 3]; 21]>)> = vec![
+        (0, false, Some(build_synthetic_open_palm([0.35, 0.45], 1.0, aspect))),
+        (33, false, Some(build_synthetic_open_palm([0.45, 0.45], 1.0, aspect))),
+        // Single click (hold < breakaway then release)
+        (66, false, Some(build_synthetic_pinch_palm([0.45, 0.45], 1.0, aspect))),
+        (110, false, Some(build_synthetic_pinch_palm([0.45, 0.45], 1.0, aspect))),
+        (145, false, Some(build_synthetic_open_palm([0.45, 0.45], 1.0, aspect))),
+        // Cooldown expires (> 160 ms), then pinch + drag across screen
+        (320, false, Some(build_synthetic_pinch_palm([0.45, 0.45], 1.0, aspect))),
+        (365, false, Some(build_synthetic_pinch_palm([0.45, 0.45], 1.0, aspect))),
+        (400, false, Some(build_synthetic_pinch_palm([0.60, 0.55], 1.0, aspect))),
+        (433, false, Some(build_synthetic_open_palm([0.60, 0.55], 1.0, aspect))),
+        // Closed fist pause (80 ms confirm)
+        (466, false, Some(build_synthetic_fist_palm([0.60, 0.55], 1.0, aspect))),
+        (560, false, Some(build_synthetic_fist_palm([0.60, 0.55], 1.0, aspect))),
+        // Reopen palm (60 ms confirm) -> Move
+        (600, false, Some(build_synthetic_open_palm([0.50, 0.50], 1.0, aspect))),
+        (670, false, Some(build_synthetic_open_palm([0.50, 0.50], 1.0, aspect))),
+        // Hand exits frame -> NoHand
+        (705, false, None),
+    ];
+
+    let mut jsonl = String::new();
+    for (t_ms, paused, lm) in &steps {
+        let lm_json = serde_json::to_string(lm).unwrap();
+        jsonl.push_str(&format!(
+            "{{\"t_ms\":{t_ms},\"hotkey_paused\":{paused},\"landmarks\":{lm_json}}}\n"
+        ));
+    }
+
+    let records: Vec<ReplayRecord> = jsonl
+        .lines()
+        .map(|line| serde_json::from_str::<ReplayRecord>(line).unwrap())
+        .collect();
+
+    let cfg = AppConfig::default();
+    let mut controller = CursorController::new(&cfg, MonitorRect::from_size(1920, 1080));
+    let t0 = Instant::now();
+
+    let mut states = Vec::new();
+    let mut actions = Vec::new();
+
+    for rec in &records {
+        let obs = rec.landmarks.map(|lm| HandObservation {
+            landmarks_norm: lm,
+            landmarks_px: lm,
+            confidence: 0.95,
+            handedness: 0.9,
+            used_palm_detector: false,
+            is_grace_frame: false,
+        });
+        let out = controller.update(
+            t0 + Duration::from_millis(rec.t_ms),
+            obs.as_ref(),
+            640,
+            480,
+            rec.hotkey_paused,
+        );
+        states.push(out.state);
+        actions.extend(out.actions);
+    }
+
+    assert!(states.contains(&GestureState::Move));
+    assert!(states.contains(&GestureState::LeftPinchHold));
+    assert!(states.contains(&GestureState::DragActive));
+    assert!(states.contains(&GestureState::PausedByFist));
+    assert_eq!(states.last(), Some(&GestureState::NoHand));
+
+    let downs = actions
+        .iter()
+        .filter(|a| **a == PointerAction::LeftDown)
+        .count();
+    let ups = actions
+        .iter()
+        .filter(|a| **a == PointerAction::LeftUp)
+        .count();
+    assert_eq!(downs, 2);
+    assert_eq!(ups, 2);
+
+    // Deterministic latency micro-benchmark across 1,000 replayed frames
+    let mut bench_ctrl = CursorController::new(&cfg, MonitorRect::from_size(1920, 1080));
+    let start = Instant::now();
+    for i in 0..1000u64 {
+        let rec = &records[(i as usize) % records.len()];
+        let obs = rec.landmarks.map(|lm| HandObservation {
+            landmarks_norm: lm,
+            landmarks_px: lm,
+            confidence: 0.95,
+            handedness: 0.9,
+            used_palm_detector: false,
+            is_grace_frame: false,
+        });
+        let _ = bench_ctrl.update(
+            t0 + Duration::from_millis(i * 33),
+            obs.as_ref(),
+            640,
+            480,
+            rec.hotkey_paused,
+        );
+    }
+    let avg_ms = (start.elapsed().as_secs_f64() * 1000.0) / 1000.0;
+    assert!(avg_ms < 0.5, "expected < 0.5 ms/frame, got {avg_ms:.4} ms");
 }

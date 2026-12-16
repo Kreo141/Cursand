@@ -20,7 +20,7 @@ pub struct CliArgs {
     #[arg(long)]
     pub config: Option<PathBuf>,
 
-    /// Enable visual debug overlay (planned in Phase 3)
+    /// Enable visual debug overlay window
     #[arg(long)]
     pub debug: bool,
 

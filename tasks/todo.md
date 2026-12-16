@@ -206,12 +206,12 @@ Source plan: [plan.md](file:///home/ako/Personal/DevEnv/Projects/BigProject/Curs
 **Description:** Build a lightweight CPU-rendered debug window using `minifb` active only when `--debug` is passed. Render the mirrored webcam feed, inner active box rectangle, 21 hand landmarks, palm centroid anchor, live pinch/fist ratios, current FSM state, low-light warning, and FPS/latency readout, with `Esc`/`q` window focus exit.
 
 **Acceptance criteria:**
-- [ ] `--debug` opens a smooth preview window showing live landmarks, active box, FSM state, and telemetry.
-- [ ] Pressing `Esc` or `q` in the debug window exits safely and releases any held buttons.
-- [ ] Running without `--debug` allocates zero `minifb` buffers or window resources.
+- [x] `--debug` opens a smooth preview window showing live landmarks, active box, FSM state, and telemetry.
+- [x] Pressing `Esc` or `q` in the debug window exits safely and releases any held buttons.
+- [x] Running without `--debug` allocates zero `minifb` buffers or window resources.
 
 **Verification:**
-- [ ] Build succeeds: `cargo check`
+- [x] Build succeeds: `cargo check`
 - [ ] Manual check: Launch with `--debug` to visually verify active box alignment and gesture thresholds; launch without `--debug` to confirm headless operation.
 
 **Dependencies:** Task 7
@@ -230,13 +230,13 @@ Source plan: [plan.md](file:///home/ako/Personal/DevEnv/Projects/BigProject/Curs
 **Description:** Eliminate per-frame heap allocations in image preprocessing and tensor construction, add the 5-stage ring-buffer telemetry reporter (`--stats`), tune `ort` `intra_threads` (`2` default), and add an offline JSONL landmark replay test/benchmark to measure FSM/smoothing latency deterministically.
 
 **Acceptance criteria:**
-- [ ] Hot loop reuses pre-allocated RGB and ONNX input tensor buffers across frames.
-- [ ] `--stats` prints rolling FPS, dropped frames, palm-detector %, and p50/p95 stage and end-to-end latency every 2 seconds.
+- [x] Hot loop reuses pre-allocated RGB and ONNX input tensor buffers across frames.
+- [x] `--stats` prints rolling FPS, dropped frames, palm-detector %, and p50/p95 stage and end-to-end latency every 2 seconds.
 - [ ] 60-second active tracking run meets targets: `>= 30 FPS`, `< 35 ms` p95 latency, `< 80 MB` RSS in headless mode.
 
 **Verification:**
-- [ ] Tests pass: `cargo test --release`
-- [ ] Build succeeds: `cargo build --release`
+- [x] Tests pass: `cargo test --release`
+- [x] Build succeeds: `cargo build --release`
 - [ ] Manual check: Profile 60s active session with `--stats` + `pidstat` (Linux X11) and Task Manager/PerfMon (Windows).
 
 **Dependencies:** Task 8
@@ -256,12 +256,12 @@ Source plan: [plan.md](file:///home/ako/Personal/DevEnv/Projects/BigProject/Curs
 **Description:** Add a model download and SHA-256 verification script for `palm_detection_lite.onnx` and `hand_landmark_lite.onnx`, and write `README.md` covering Windows and Linux X11 prerequisites, build/run instructions, safety shortcuts, and config tuning tips.
 
 **Acceptance criteria:**
-- [ ] Model fetch script downloads both ONNX files into `models/` and verifies SHA-256 checksums.
-- [ ] `README.md` documents exact build steps, Linux X11/V4L2 dependencies, Windows camera permissions, CLI flags, and `config.default.toml` tuning.
+- [x] Model fetch script downloads both ONNX files into `models/` and verifies SHA-256 checksums.
+- [x] `README.md` documents exact build steps, Linux X11/V4L2 dependencies, Windows camera permissions, CLI flags, and `config.default.toml` tuning.
 - [ ] Clean release build and smoke test succeed on both Windows and Linux X11.
 
 **Verification:**
-- [ ] Build succeeds: `cargo build --release`
+- [x] Build succeeds: `cargo build --release`
 - [ ] Manual check: Follow `README.md` from a clean directory on Windows and Linux X11 to confirm setup and run steps work end-to-end.
 
 **Dependencies:** Task 9
@@ -276,6 +276,6 @@ Source plan: [plan.md](file:///home/ako/Personal/DevEnv/Projects/BigProject/Curs
 ---
 
 ### Checkpoint 3: Release Ready
-- [ ] All tests pass in `--release` mode
+- [x] All tests pass in `--release` mode
 - [ ] Performance targets (`>= 30 FPS`, `< 35 ms` p95 latency, `< 80 MB` RSS) verified on CPU
 - [ ] Windows and Linux X11 builds and documentation verified

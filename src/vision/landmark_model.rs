@@ -69,44 +69,51 @@ impl LandmarkModel {
 
         // OpenCV Zoo handpose outputs in order:
         // [0] screen landmarks (1, 63), [1] conf (1, 1), [2] handedness (1, 1), [3] world landmarks (1, 63).
-        // Match by name if available and fall back to shape/order defensively.
-        let mut screen_landmarks: Option<Vec<f32>> = None;
-        let mut scalars: Vec<(&str, f32)> = Vec::new();
+        // Borrow slices directly and use stack arrays to avoid per-frame heap allocations.
+        let mut lm_idx: Option<usize> = None;
+        let mut scalars: [(&str, f32); 4] = [("", 0.0); 4];
+        let mut scalar_count = 0usize;
 
-        for (name, value) in outputs.iter() {
+        for (idx, (name, value)) in outputs.iter().enumerate() {
             let (_shape, data) = value
                 .try_extract_tensor::<f32>()
                 .context("failed to extract landmark output tensor")?;
             if data.len() == 63 {
-                if name.to_ascii_lowercase().contains("world") {
+                if contains_ascii_ci(name, "world") {
                     continue;
                 }
-                if screen_landmarks.is_none() {
-                    screen_landmarks = Some(data.to_vec());
+                if lm_idx.is_none() {
+                    lm_idx = Some(idx);
                 }
-            } else if data.len() == 1 {
-                scalars.push((name, data[0]));
+            } else if data.len() == 1 && scalar_count < scalars.len() {
+                scalars[scalar_count] = (name, data[0]);
+                scalar_count += 1;
             }
         }
 
-        let raw_lm = screen_landmarks
+        let lm_idx = lm_idx
             .context("landmark model did not return expected [1, 63] landmarks tensor")?;
+        let (_, raw_lm) = outputs[lm_idx]
+            .try_extract_tensor::<f32>()
+            .context("failed to extract landmark coordinates tensor")?;
 
         let mut confidence = None;
         let mut handedness = None;
-        for &(name, val) in &scalars {
-            let lower = name.to_ascii_lowercase();
-            if lower.contains("handflag") || lower.contains("score") || lower.contains("conf") {
+        for &(name, val) in &scalars[..scalar_count] {
+            if contains_ascii_ci(name, "handflag")
+                || contains_ascii_ci(name, "score")
+                || contains_ascii_ci(name, "conf")
+            {
                 confidence = Some(val);
-            } else if lower.contains("handed") {
+            } else if contains_ascii_ci(name, "handed") {
                 handedness = Some(val);
             }
         }
         let confidence = confidence
-            .or_else(|| scalars.first().map(|s| s.1))
+            .or_else(|| (scalar_count > 0).then_some(scalars[0].1))
             .context("landmark model did not return confidence score")?;
         let handedness = handedness
-            .or_else(|| scalars.get(1).map(|s| s.1))
+            .or_else(|| (scalar_count > 1).then_some(scalars[1].1))
             .unwrap_or(0.5);
 
         let mut landmarks_px = [[0.0f32; 3]; 21];
@@ -124,4 +131,14 @@ impl LandmarkModel {
             handedness,
         })
     }
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return n.is_empty();
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }

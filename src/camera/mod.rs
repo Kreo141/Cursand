@@ -22,6 +22,13 @@ pub struct Frame {
 
 pub trait CameraSource: Send {
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<Frame>>;
+    fn next_frame_into(
+        &mut self,
+        timeout: Duration,
+        _reuse_buf: Option<Vec<u8>>,
+    ) -> Result<Option<Frame>> {
+        self.next_frame(timeout)
+    }
     fn resolution(&self) -> (u32, u32);
 }
 
@@ -39,6 +46,7 @@ pub fn open_camera(cfg: &CameraConfig) -> Result<Box<dyn CameraSource>> {
 #[derive(Default)]
 struct MailboxInner {
     latest: Option<Frame>,
+    recycled_rgb: Option<Vec<u8>>,
     closed: bool,
     dropped_frames: u64,
 }
@@ -68,9 +76,24 @@ impl FrameMailbox {
         if dropped {
             guard.dropped_frames += 1;
         }
-        guard.latest = Some(frame);
+        if let Some(old) = guard.latest.replace(frame) {
+            guard.recycled_rgb = Some(old.rgb);
+        }
         self.ready.notify_one();
         dropped
+    }
+
+    pub fn recycle(&self, buf: Vec<u8>) {
+        let mut guard = self.inner.lock().expect("mailbox mutex poisoned");
+        guard.recycled_rgb = Some(buf);
+    }
+
+    pub fn take_recycled(&self) -> Option<Vec<u8>> {
+        self.inner
+            .lock()
+            .expect("mailbox mutex poisoned")
+            .recycled_rgb
+            .take()
     }
 
     /// Wait up to `timeout` for the latest frame. Returns None on timeout or close.
@@ -123,7 +146,8 @@ pub fn spawn_capture_thread(
         .name("capture".to_string())
         .spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                match camera.next_frame(Duration::from_millis(50)) {
+                let reuse = mailbox.take_recycled();
+                match camera.next_frame_into(Duration::from_millis(50), reuse) {
                     Ok(Some(frame)) => {
                         mailbox.push(frame);
                     }

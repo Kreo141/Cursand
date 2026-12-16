@@ -96,6 +96,16 @@ v4l2_cam_t *v4l2_cam_open(uint32_t index, uint32_t req_width, uint32_t req_heigh
         (void)xioctl(fd, VIDIOC_S_PARM, &parm);
     }
 
+#ifdef V4L2_CID_EXPOSURE_AUTO_PRIORITY
+    {
+        struct v4l2_control ctrl;
+        memset(&ctrl, 0, sizeof(ctrl));
+        ctrl.id = V4L2_CID_EXPOSURE_AUTO_PRIORITY;
+        ctrl.value = 0;
+        (void)xioctl(fd, VIDIOC_S_CTRL, &ctrl);
+    }
+#endif
+
     struct v4l2_requestbuffers req;
     memset(&req, 0, sizeof(req));
     req.count = MAX_V4L2_BUFFERS;

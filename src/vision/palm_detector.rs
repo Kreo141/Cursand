@@ -19,6 +19,7 @@ pub struct PalmDetector {
     session: Session,
     input_buf: Vec<f32>,
     anchors: Vec<[f32; 2]>,
+    candidates_buf: Vec<PalmDetection>,
     score_threshold: f32,
     nms_threshold: f32,
 }
@@ -44,6 +45,7 @@ impl PalmDetector {
             session,
             input_buf: vec![0.0f32; PALM_INPUT_SIZE * PALM_INPUT_SIZE * 3],
             anchors: generate_anchors(),
+            candidates_buf: Vec::with_capacity(32),
             score_threshold,
             nms_threshold,
         })
@@ -64,32 +66,46 @@ impl PalmDetector {
             .run(ort::inputs![input_tensor])
             .context("palm detection inference failed")?;
 
-        let mut regressors_flat: Option<Vec<f32>> = None;
-        let mut scores_flat: Option<Vec<f32>> = None;
+        let mut reg_idx: Option<usize> = None;
+        let mut score_idx: Option<usize> = None;
 
-        for (_, value) in outputs.iter() {
+        for (idx, (_, value)) in outputs.iter().enumerate() {
             let (shape, data) = value
                 .try_extract_tensor::<f32>()
                 .context("failed to extract palm output tensor")?;
-            let dims: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
-            if dims.ends_with(&[NUM_ANCHORS, 18]) || data.len() == NUM_ANCHORS * 18 {
-                regressors_flat = Some(data.to_vec());
-            } else if dims.ends_with(&[NUM_ANCHORS, 1]) || data.len() == NUM_ANCHORS {
-                scores_flat = Some(data.to_vec());
+            let is_reg = (shape.len() >= 2
+                && shape[shape.len() - 2] == NUM_ANCHORS as i64
+                && shape[shape.len() - 1] == 18)
+                || data.len() == NUM_ANCHORS * 18;
+            let is_score = (shape.len() >= 2
+                && shape[shape.len() - 2] == NUM_ANCHORS as i64
+                && shape[shape.len() - 1] == 1)
+                || data.len() == NUM_ANCHORS;
+            if is_reg {
+                reg_idx = Some(idx);
+            } else if is_score {
+                score_idx = Some(idx);
             }
         }
 
-        let regressors = regressors_flat
+        let reg_idx = reg_idx
             .context("palm model did not return expected [1, 2016, 18] regressors tensor")?;
-        let scores = scores_flat
+        let score_idx = score_idx
             .context("palm model did not return expected [1, 2016, 1] scores tensor")?;
+
+        let (_, regressors) = outputs[reg_idx]
+            .try_extract_tensor::<f32>()
+            .context("failed to extract palm regressors tensor")?;
+        let (_, scores) = outputs[score_idx]
+            .try_extract_tensor::<f32>()
+            .context("failed to extract palm scores tensor")?;
 
         let scale = (width.max(height)) as f32;
         let pad_bias_x = pad_left_px / ratio;
         let pad_bias_y = pad_top_px / ratio;
         let inv_input = 1.0 / PALM_INPUT_SIZE as f32;
 
-        let mut candidates = Vec::new();
+        self.candidates_buf.clear();
         for (i, anchor) in self.anchors.iter().enumerate() {
             let prob = sigmoid(scores[i]);
             if prob < self.score_threshold {
@@ -108,14 +124,14 @@ impl PalmDetector {
                 keypoints[k][1] = (reg[4 + k * 2 + 1] * inv_input + anchor[1]) * scale - pad_bias_y;
             }
 
-            candidates.push(PalmDetection {
+            self.candidates_buf.push(PalmDetection {
                 bbox,
                 keypoints,
                 score: prob,
             });
         }
 
-        Ok(nms(candidates, self.nms_threshold))
+        Ok(nms_slice(&mut self.candidates_buf, self.nms_threshold))
     }
 }
 
@@ -215,9 +231,13 @@ pub fn letterbox_rgb_to_nhwc_f32(
 }
 
 pub fn nms(mut detections: Vec<PalmDetection>, iou_thresh: f32) -> Vec<PalmDetection> {
+    nms_slice(&mut detections, iou_thresh)
+}
+
+pub fn nms_slice(detections: &mut [PalmDetection], iou_thresh: f32) -> Vec<PalmDetection> {
     detections.sort_by(|a, b| b.score.total_cmp(&a.score));
-    let mut kept = Vec::new();
-    for det in detections {
+    let mut kept = Vec::with_capacity(detections.len().min(8));
+    for &det in detections.iter() {
         if kept
             .iter()
             .all(|k: &PalmDetection| iou(&det.bbox, &k.bbox) <= iou_thresh)

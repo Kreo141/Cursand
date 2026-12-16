@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+#[cfg(not(target_os = "linux"))]
 use crossterm::terminal;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -44,8 +45,8 @@ impl ControlFlags {
 pub struct HotkeyGuard {
     _manager: Option<GlobalHotKeyManager>,
     stop_listeners: Arc<AtomicBool>,
-    raw_mode_enabled: bool,
     threads: Vec<JoinHandle<()>>,
+    _tty_guard: Option<TtyModeGuard>,
 }
 
 impl HotkeyGuard {
@@ -96,61 +97,64 @@ impl HotkeyGuard {
             }
         };
 
-        // Focused terminal shortcuts (Esc / q to quit, p to pause) when attached to a TTY.
-        let mut raw_mode_enabled = false;
-        if std::io::stdin().is_terminal() {
-            if let Err(err) = terminal::enable_raw_mode() {
-                tracing::warn!(error = %err, "failed to enable terminal raw mode for Esc/q shortcuts");
-            } else {
-                raw_mode_enabled = true;
-                let tty_flags = Arc::clone(&flags);
-                let tty_stop = Arc::clone(&stop_listeners);
-                let handle = thread::Builder::new()
-                    .name("tty-hotkey".to_string())
-                    .spawn(move || {
-                        while !tty_stop.load(Ordering::Relaxed) && !tty_flags.should_exit() {
-                            match event::poll(Duration::from_millis(50)) {
-                                Ok(true) => {
-                                    if let Ok(Event::Key(key)) = event::read() {
-                                        match key.code {
-                                            KeyCode::Esc
-                                            | KeyCode::Char('q')
-                                            | KeyCode::Char('Q') => {
-                                                tty_flags.request_exit();
-                                                break;
+        // Focused terminal shortcuts (Esc / q to quit, p to pause) when attached to a foreground TTY.
+        let mut tty_guard = None;
+        if is_foreground_tty() {
+            match TtyModeGuard::enable() {
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to configure terminal for Esc/q shortcuts");
+                }
+                Ok(guard) => {
+                    tty_guard = Some(guard);
+                    let tty_flags = Arc::clone(&flags);
+                    let tty_stop = Arc::clone(&stop_listeners);
+                    let handle = thread::Builder::new()
+                        .name("tty-hotkey".to_string())
+                        .spawn(move || {
+                            while !tty_stop.load(Ordering::Relaxed) && !tty_flags.should_exit() {
+                                match event::poll(Duration::from_millis(50)) {
+                                    Ok(true) => {
+                                        if let Ok(Event::Key(key)) = event::read() {
+                                            match key.code {
+                                                KeyCode::Esc
+                                                | KeyCode::Char('q')
+                                                | KeyCode::Char('Q') => {
+                                                    tty_flags.request_exit();
+                                                    break;
+                                                }
+                                                KeyCode::Char('c')
+                                                    if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                                {
+                                                    tty_flags.request_exit();
+                                                    break;
+                                                }
+                                                KeyCode::Char('p') | KeyCode::Char('P') => {
+                                                    let now_paused = tty_flags.toggle_paused();
+                                                    tracing::info!(
+                                                        paused = now_paused,
+                                                        "terminal pause key toggled"
+                                                    );
+                                                }
+                                                _ => {}
                                             }
-                                            KeyCode::Char('c')
-                                                if key.modifiers.contains(KeyModifiers::CONTROL) =>
-                                            {
-                                                tty_flags.request_exit();
-                                                break;
-                                            }
-                                            KeyCode::Char('p') | KeyCode::Char('P') => {
-                                                let now_paused = tty_flags.toggle_paused();
-                                                tracing::info!(
-                                                    paused = now_paused,
-                                                    "terminal pause key toggled"
-                                                );
-                                            }
-                                            _ => {}
                                         }
                                     }
+                                    Ok(false) => {}
+                                    Err(_) => break,
                                 }
-                                Ok(false) => {}
-                                Err(_) => break,
                             }
-                        }
-                    })
-                    .context("failed to spawn terminal key listener thread")?;
-                threads.push(handle);
+                        })
+                        .context("failed to spawn terminal key listener thread")?;
+                    threads.push(handle);
+                }
             }
         }
 
         Ok(Self {
             _manager: manager,
             stop_listeners,
-            raw_mode_enabled,
             threads,
+            _tty_guard: tty_guard,
         })
     }
 }
@@ -161,7 +165,64 @@ impl Drop for HotkeyGuard {
         for handle in self.threads.drain(..) {
             let _ = handle.join();
         }
-        if self.raw_mode_enabled {
+        self._tty_guard = None;
+    }
+}
+
+fn is_foreground_tty() -> bool {
+    if !std::io::stdin().is_terminal() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) == libc::getpgrp() }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+struct TtyModeGuard {
+    #[cfg(target_os = "linux")]
+    orig: libc::termios,
+}
+
+impl TtyModeGuard {
+    fn enable() -> std::io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut orig = unsafe { std::mem::zeroed::<libc::termios>() };
+            if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut orig) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut next = orig;
+            // Disable canonical buffering and echo for single-key Esc/q/p detection while
+            // preserving OPOST/ONLCR (clean newlines) and ISIG.
+            next.c_lflag &= !(libc::ICANON | libc::ECHO);
+            next.c_cc[libc::VMIN] = 1;
+            next.c_cc[libc::VTIME] = 0;
+            if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &next) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(Self { orig })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            terminal::enable_raw_mode()?;
+            Ok(Self {})
+        }
+    }
+}
+
+impl Drop for TtyModeGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.orig);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
             let _ = terminal::disable_raw_mode();
         }
     }

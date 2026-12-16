@@ -131,6 +131,14 @@ impl Drop for V4l2Camera {
 
 impl CameraSource for V4l2Camera {
     fn next_frame(&mut self, timeout: Duration) -> Result<Option<Frame>> {
+        self.next_frame_into(timeout, None)
+    }
+
+    fn next_frame_into(
+        &mut self,
+        timeout: Duration,
+        reuse_buf: Option<Vec<u8>>,
+    ) -> Result<Option<Frame>> {
         let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
         let mut ptr: *const u8 = std::ptr::null();
         let mut len: usize = 0;
@@ -163,7 +171,7 @@ impl CameraSource for V4l2Camera {
         let raw = unsafe { slice::from_raw_parts(ptr, len) };
         let rgb = match self.format {
             PixelFormat::Mjpeg => decode_mjpeg_to_rgb(raw, self.width, self.height)?,
-            PixelFormat::Yuyv => decode_yuyv_to_rgb(raw, self.width, self.height)?,
+            PixelFormat::Yuyv => decode_yuyv_to_rgb(raw, self.width, self.height, reuse_buf)?,
         };
 
         Ok(Some(Frame {
@@ -205,7 +213,12 @@ fn decode_mjpeg_to_rgb(data: &[u8], expected_w: u32, expected_h: u32) -> Result<
     }
 }
 
-fn decode_yuyv_to_rgb(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+fn decode_yuyv_to_rgb(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    reuse_buf: Option<Vec<u8>>,
+) -> Result<Vec<u8>> {
     let expected_len = (width as usize) * (height as usize) * 2;
     if data.len() < expected_len {
         bail!(
@@ -215,7 +228,9 @@ fn decode_yuyv_to_rgb(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
         );
     }
 
-    let mut rgb = vec![0u8; (width as usize) * (height as usize) * 3];
+    let out_len = (width as usize) * (height as usize) * 3;
+    let mut rgb = reuse_buf.unwrap_or_default();
+    rgb.resize(out_len, 0);
     let clamp = |v: i32| -> u8 { v.clamp(0, 255) as u8 };
 
     for (chunk, out_pair) in data[..expected_len]

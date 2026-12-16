@@ -45,6 +45,12 @@ pub struct HandObservation {
     pub is_grace_frame: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct TrackOutcome {
+    pub observation: Option<HandObservation>,
+    pub used_palm_detector: bool,
+}
+
 pub struct HandTracker {
     _env: Environment,
     palm_detector: PalmDetector,
@@ -101,15 +107,31 @@ impl HandTracker {
         width: u32,
         height: u32,
     ) -> Result<Option<HandObservation>> {
+        Ok(self.track_with_meta(rgb, width, height)?.observation)
+    }
+
+    pub fn track_with_meta(
+        &mut self,
+        rgb: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<TrackOutcome> {
         if let Some(roi) = self.active_roi {
             let result = self.landmark_model.infer(rgb, width, height, &roi)?;
-            return Ok(self.handle_track_result(result, width, height, false));
+            let observation = self.handle_track_result(result, width, height, false);
+            return Ok(TrackOutcome {
+                observation,
+                used_palm_detector: false,
+            });
         }
 
         // Acquire mode: detect candidate palms and rank deterministically.
         let palms = self.palm_detector.detect(rgb, width, height)?;
         if palms.is_empty() {
-            return Ok(None);
+            return Ok(TrackOutcome {
+                observation: None,
+                used_palm_detector: true,
+            });
         }
 
         let diag = ((width * width + height * height) as f32).sqrt();
@@ -129,7 +151,11 @@ impl HandTracker {
             if result.confidence >= self.conf_threshold {
                 if self.preferred_hand.matches(result.handedness) {
                     self.active_roi = Some(roi);
-                    return Ok(self.handle_track_result(result, width, height, true));
+                    let observation = self.handle_track_result(result, width, height, true);
+                    return Ok(TrackOutcome {
+                        observation,
+                        used_palm_detector: true,
+                    });
                 }
                 if fallback.is_none() {
                     fallback = Some((result, roi));
@@ -137,16 +163,13 @@ impl HandTracker {
             }
         }
 
-        if self.preferred_hand == PreferredHand::Any {
-            return Ok(None);
-        }
-
         if let Some((result, roi)) = fallback {
-            // If only one hand is visible and doesn't match preferred_hand, skip it when multiple
-            // checks happened; if user only showed one hand, keep tracking strict to preferred_hand.
             let _ = (result, roi);
         }
-        Ok(None)
+        Ok(TrackOutcome {
+            observation: None,
+            used_palm_detector: true,
+        })
     }
 
     fn handle_track_result(
